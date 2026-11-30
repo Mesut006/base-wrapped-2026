@@ -1,36 +1,83 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Base Wrapped 2026 🔵
 
-## Getting Started
+Cüzdanını bağla, 2026'da Base'de yaptıklarını kaydırmalı bir hikaye olarak gör, "Base kişiliğini" öğren ve hak ettiğin rozetleri (soulbound ERC-1155) zincir üzerinde al.
 
-First, run the development server:
+*Connect your wallet, see your 2026 on Base as a swipeable story, find your Base persona and claim soulbound badges for what you actually did.*
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+Base App ve Farcaster içinde **mini app** olarak, normal tarayıcıda da web sitesi olarak çalışır.
+
+## Nasıl çalışır
+
+```
+Cüzdan ──► /api/wrapped ──► Blockscout (Base) ──► istatistik + persona + rozet uygunluğu
+                                                          │
+Rozet al ─► /api/claim ──► sunucu EIP-712 imzası ─────────┘
+            │
+            └─► BaseWrappedBadges.claim(ids, deadline, imza)  →  rozetler mint edilir
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+- **Veri:** Etherscan, Base için ücretsiz API'yi kapattığı için [Blockscout](https://base.blockscout.com) kullanılıyor. Normal cüzdanlarda gönderilen işlemler, smart wallet'larda (Base Account) ERC-4337 user operation'ları sayılır.
+- **Spam koruması:** NFT mint sayısına sadece kullanıcının kendi başlattığı işlemlerdeki mint'ler, token sayısına sadece gönderilen token'lar girer. Airdrop spam'i sayılmaz.
+- **Rozet güvenliği:** Uygunluk sunucuda hesaplanır ve imzalanır. Kontrat imzayı `msg.sender`'a bağlar, yani bir imzayı sadece o cüzdan kullanabilir. Rozetler devredilemez (soulbound) ve her rozet cüzdan başına bir kez alınır.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+## Rozetler
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+| id | Rozet | Koşul |
+|---|---|---|
+| 1 | 🔵 Base Vatandaşı | 2026'da en az 1 işlem |
+| 2 | 📅 Müdavim | 30 farklı gün aktif |
+| 3 | 🏛️ Sadık | 100 farklı gün aktif |
+| 4 | 💯 Yüzbaşı | 100+ işlem |
+| 5 | ⚡ Güç Kullanıcısı | 1.000+ işlem |
+| 6 | 🔥 Seri | 7 gün üst üste işlem |
+| 7 | 🛠️ Builder | En az 1 kontrat deploy |
+| 8 | 🖼️ Koleksiyoncu | 5+ NFT mint |
+| 9 | 🧭 Kaşif | 25+ farklı kontrat |
+| 10 | 🪙 Token Avcısı | 10+ farklı token gönderimi |
+| 11 | 🌅 Erkenci | Yılın ilk işlemi Ocak'ta |
+| 12 | 🦉 Gece Kuşu | İşlemlerin %25'inden fazlası 00:00–05:00 arası |
 
-## Learn More
+Koşullar `src/lib/badges.ts` içinde. Rozet eklerseniz kontratta `setMaxBadgeId` ile üst sınırı artırın; mevcut id'leri değiştirmeyin.
 
-To learn more about Next.js, take a look at the following resources:
+## Proje yapısı
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+```
+contracts/BaseWrappedBadges.sol   Rozet kontratı (ERC-1155, soulbound, EIP-712 claim)
+contracts/test/                   Kontrat testleri (bellek içi EVM)
+scripts/compile.mjs               solc ile derleme → contracts/out + src/lib/badgesAbi.ts
+scripts/deploy.mjs                Deploy (Base Sepolia / Base)
+src/lib/blockscout.ts             Zincir verisini çeken katman
+src/lib/stats.ts                  İstatistik hesaplama (saf fonksiyon, testli)
+src/lib/badges.ts                 Rozetler ve persona kuralları
+src/app/WrappedApp.tsx            Hikaye arayüzü, claim ve paylaşım
+src/app/api/…                     wrapped, claim, og (paylaşım kartı), badge metadata/görsel
+src/app/.well-known/farcaster.json  Mini app manifesti
+```
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+## Yerelde çalıştırma
 
-## Deploy on Vercel
+```bash
+npm install
+cp .env.example .env.local     # WRAPPED_MOCK=1 ile sahte veriyle deneyebilirsiniz
+npm run dev                    # http://localhost:3000
+npm test                       # istatistik ve veri katmanı testleri
+npm run test:contracts         # kontrat testleri
+```
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+## Yayına alma (adım adım)
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+1. **Signer cüzdanı oluşturun.** Sadece imza atmak için yeni bir cüzdan; içine para koymaya gerek yok. Özel anahtarı `SIGNER_PRIVATE_KEY` olacak, adresi deploy'da kullanılacak.
+2. **Vercel'e deploy edin.** Repoyu Vercel'e bağlayın, `.env.example`'daki değişkenleri girin (`NEXT_PUBLIC_URL` = Vercel adresi). Bu aşamada `NEXT_PUBLIC_BADGE_CONTRACT` boş kalabilir.
+3. **Kontratı önce testnet'e deploy edin:**
+   ```bash
+   DEPLOYER_PRIVATE_KEY=0x... SIGNER_ADDRESS=0x... \
+   BADGE_BASE_URI=https://<vercel-adresiniz>/api/badge/ \
+   npm run deploy:sepolia
+   ```
+   Çıkan adresi Vercel'de `NEXT_PUBLIC_BADGE_CONTRACT` olarak girip yeniden deploy edin, claim'i deneyin.
+4. **Canlıya geçiş:** Aynı komutu `npm run deploy:base` ile çalıştırın, `NEXT_PUBLIC_CHAIN=base` ve yeni adresi girin. Kontratı Basescan/Blockscout'ta doğrulatın (verify).
+5. **Mini app manifesti:** Base Build ya da Farcaster manifest aracında domain'inizi imzalayın, çıkan `header/payload/signature` değerlerini `FARCASTER_*` değişkenlerine girin. Sonra uygulamayı Base.dev'de doğrulatın.
+
+## Lisans
+
+MIT. Paylaşım görsellerinde kullanılan Fira Sans fontu SIL Open Font License altındadır (`assets/fonts/OFL-FiraSans.txt`).
