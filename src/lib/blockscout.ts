@@ -4,11 +4,16 @@ import { YEAR_END, YEAR_START, type ActivityTx, type NftTransfer, type RawActivi
 /**
  * Base Blockscout API istemcisi.
  * Etherscan Base için ücretsiz API'yi kapattığından Blockscout kullanılıyor.
- * BLOCKSCOUT_URL varsayılanı: https://base.blockscout.com
- * BLOCKSCOUT_API_KEY opsiyonel (Blockscout PRO anahtarı, daha yüksek limit için).
+ *
+ * BLOCKSCOUT_API_KEY (proapi_...) verilirse birleşik PRO API kullanılır: https://api.blockscout.com/8453
+ * Anahtar dev.blockscout.com'dan ücretsiz alınır. Anahtarsız istekler sunuculardan (Vercel) 403 alabiliyor.
+ * BLOCKSCOUT_URL ile adres elle de verilebilir.
  */
-const BASE_URL = (process.env.BLOCKSCOUT_URL || "https://base.blockscout.com").replace(/\/$/, "");
+const BASE_CHAIN_ID = 8453;
 const API_KEY = process.env.BLOCKSCOUT_API_KEY;
+const BASE_URL = (
+  process.env.BLOCKSCOUT_URL || (API_KEY ? `https://api.blockscout.com/${BASE_CHAIN_ID}` : "https://base.blockscout.com")
+).replace(/\/$/, "");
 const PAGE_SIZE = 1000;
 const MAX_RECORDS = 10_000; // Blockscout'un hesap uç noktaları için üst sınırı
 
@@ -21,7 +26,10 @@ async function getJson<T>(url: string): Promise<T> {
       await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
       continue;
     }
-    if (!res.ok) throw new Error(`Blockscout ${res.status}: ${u.pathname}`);
+    if (!res.ok) {
+      const body = (await res.text().catch(() => "")).slice(0, 200);
+      throw new Error(`Blockscout ${res.status}: ${u.host}${u.pathname} ${API_KEY ? "(anahtarlı)" : "(anahtarsız)"} ${body}`);
+    }
     return (await res.json()) as T;
   }
   throw new Error(`Blockscout yanıt vermedi: ${u.pathname}`);
