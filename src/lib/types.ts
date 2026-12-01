@@ -46,8 +46,11 @@ export interface RawActivity {
   txs: ActivityTx[];
   tokenTransfers: TokenTransfer[];
   nftTransfers: NftTransfer[];
-  /** Veri kaynağı limitlere takıldıysa (10.000+ kayıt) true */
+  /** Veri kaynağı limitlere takıldıysa true */
   truncated: boolean;
+  /** Teşhis için: sessizce atlanan hatalar ve sorgu sayıları */
+  warnings?: string[];
+  queries?: { blocks: number; transferQueries: number };
 }
 
 export interface TopContract {

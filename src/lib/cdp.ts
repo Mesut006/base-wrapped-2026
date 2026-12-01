@@ -102,30 +102,38 @@ export async function runSql<T>(sql: string, label = "query"): Promise<T[]> {
 // Sütunlar bilinçli olarak az tutuldu (ör. büyük "input" sütunu okunmuyor): CDP sorgu başına okunan veriyi sınırlıyor.
 export function activitySql(addr: string, from = YEAR_START_S, to = YEAR_END_S) {
   return `
-SELECT 'tx' AS kind, transaction_hash AS hash, toUnixTimestamp(timestamp) AS ts, to_address AS target,
+SELECT 'tx' AS kind, block_number AS bn, transaction_hash AS hash, toUnixTimestamp(timestamp) AS ts, to_address AS target,
        value, '0' AS fee, toUInt8(1) AS ok
 FROM base.transactions
 WHERE from_address = '${addr}' AND timestamp >= ${sqlTime(from)} AND timestamp < ${sqlTime(to)} AND action = 1
 UNION ALL
-SELECT 'op' AS kind, transaction_hash AS hash, toUnixTimestamp(block_timestamp) AS ts, '' AS target,
+SELECT 'op' AS kind, block_number AS bn, transaction_hash AS hash, toUnixTimestamp(block_timestamp) AS ts, '' AS target,
        '0' AS value, actual_gas_cost AS fee, toUInt8(success = 'success') AS ok
 FROM base.decoded_user_operations
 WHERE sender = '${addr}' AND block_timestamp >= ${sqlTime(from)} AND block_timestamp < ${sqlTime(to)} AND action = 1
 LIMIT ${MAX_ROWS}`.trim();
 }
 
-export function transfersSql(addr: string, from = YEAR_START_S, to = YEAR_END_S) {
+/**
+ * Transferler: sadece cüzdanın işlem yaptığı bloklara bakılır (block_number IN …).
+ * Tüm yılın olaylarını taramak CDP'nin veri sınırını aşıyor; blok listesiyle sorgu çok ucuz.
+ * Bu bloklardaki, cüzdanın topic'lerde geçtiği ERC-20/721/1155 transferleri döner.
+ */
+export function transfersSql(addr: string, blocks: number[]) {
   const padded = "0x000000000000000000000000" + addr.slice(2);
   return `
 SELECT transaction_hash AS hash, toUnixTimestamp(block_timestamp) AS ts, address AS contract,
        event_signature AS sig, length(topics) AS n, topics[2] AS t2, topics[3] AS t3, topics[4] AS t4
 FROM base.events
-WHERE event_signature IN ('${TRANSFER}', '${TRANSFER_SINGLE}')
-  AND block_timestamp >= ${sqlTime(from)} AND block_timestamp < ${sqlTime(to)}
+WHERE block_number IN (${blocks.join(",")})
+  AND event_signature IN ('${TRANSFER}', '${TRANSFER_SINGLE}')
   AND has(topics, '${padded}')
   AND action = 'added'
 LIMIT ${MAX_ROWS}`.trim();
 }
+
+/** Sorgu metni 10.000 karakter sınırının altında kalsın diye blok listesi parçalanır */
+export const BLOCKS_PER_QUERY = 700;
 
 const isTooBig = (e: unknown) => /limit|exceed|scanned more|memory|timed?_?out|timeout| 408 | 504 /i.test(String((e as Error)?.message ?? e));
 const MIN_SPAN_S = 14 * 86400;
@@ -162,6 +170,7 @@ async function rangedQuery<T>(label: string, build: (from: number, to: number) =
 
 export interface ActivityRow {
   kind: "tx" | "op";
+  bn?: number | string;
   hash: string;
   ts: number | string;
   target: string | null;
@@ -227,19 +236,31 @@ export function rowsToActivity(addr: string, rows: ActivityRow[], transfers: Tra
   return { address: addr, isSmartWallet: rows.some((r) => r.kind === "op"), txs, tokenTransfers, nftTransfers, truncated };
 }
 
-/** Bir cüzdanın 2026 aktivitesini çeker (2 SQL sorgusu) */
+/** Bir cüzdanın 2026 aktivitesini çeker */
 export async function fetchActivity(address: string): Promise<RawActivity> {
   if (!isAddress(address)) throw new Error("Geçersiz adres");
   const addr = address.toLowerCase();
+  const warnings: string[] = [];
   const activity = await rangedQuery<ActivityRow>("activity", (f, t) => activitySql(addr, f, t));
-  // Transfer sorgusu ağır olabilir; başarısız olursa işlem istatistikleriyle devam et
-  // Hiç işlemi olmayan cüzdan için transfer sorgusuna gerek yok (kota tasarrufu)
-  const transfers = (activity.length === 0 ? Promise.resolve([] as TransferRow[]) : rangedQuery<TransferRow>("transfers", (f, t) => transfersSql(addr, f, t))).catch((e) => {
-    console.warn("transfers query failed", addr, e);
-    return [] as TransferRow[];
-  });
-  const tr = await transfers;
-  return rowsToActivity(addr, activity, tr, activity.length >= MAX_ROWS || tr.length >= MAX_ROWS);
+
+  const blocks = [...new Set(activity.map((r) => Number(r.bn)).filter((n) => Number.isFinite(n) && n > 0))].sort((a, b) => a - b);
+  const chunks: number[][] = [];
+  for (let i = 0; i < blocks.length; i += BLOCKS_PER_QUERY) chunks.push(blocks.slice(i, i + BLOCKS_PER_QUERY));
+
+  // Transfer sorgusu başarısız olursa işlem istatistikleriyle devam et (ama nedenini kaydet)
+  const transferParts = await Promise.all(
+    chunks.map((c, i) =>
+      runSql<TransferRow>(transfersSql(addr, c), `transfers ${i + 1}/${chunks.length}`).catch((e) => {
+        const msg = String((e as Error).message).slice(0, 300);
+        warnings.push(msg);
+        console.warn("transfers query failed", addr, msg);
+        return [] as TransferRow[];
+      }),
+    ),
+  );
+  const tr = transferParts.flat();
+  const raw = rowsToActivity(addr, activity, tr, activity.length >= MAX_ROWS || tr.length >= MAX_ROWS);
+  return { ...raw, warnings, queries: { blocks: blocks.length, transferQueries: chunks.length } } as RawActivity;
 }
 
 // ---------------------------------------------------------------------------

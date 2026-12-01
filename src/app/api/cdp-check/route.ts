@@ -13,7 +13,7 @@ export async function GET(req: Request) {
   try {
     const r = await fetchActivity(addr);
     return Response.json(
-      { ok: true, ms: Date.now() - t, txs: r.txs.length, smart: r.isSmartWallet, tokenTransfers: r.tokenTransfers.length, nftTransfers: r.nftTransfers.length, truncated: r.truncated },
+      { ok: true, ms: Date.now() - t, txs: r.txs.length, smart: r.isSmartWallet, tokenTransfers: r.tokenTransfers.length, nftTransfers: r.nftTransfers.length, truncated: r.truncated, queries: r.queries, warnings: r.warnings },
       { headers: { "cache-control": "no-store" } },
     );
   } catch (e) {
