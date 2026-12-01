@@ -26,26 +26,30 @@ interface SqlResponse<T> {
   metadata?: { rowCount?: number };
 }
 
-export async function runSql<T>(sql: string): Promise<T[]> {
+export async function runSql<T>(sql: string, label = "query"): Promise<T[]> {
   if (!API_KEY) throw new Error("CDP_CLIENT_API_KEY tanımlı değil");
+  let last = "";
   for (let attempt = 0; attempt < 3; attempt++) {
+    const started = Date.now();
     const res = await fetch(ENDPOINT, {
       method: "POST",
       headers: { authorization: `Bearer ${API_KEY}`, "content-type": "application/json" },
       body: JSON.stringify({ sql, cache: { maxAgeMs: 900_000 } }),
       cache: "no-store",
     });
-    if (res.status === 429 || res.status >= 500) {
-      await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
-      continue;
+    if (res.ok) {
+      const json = (await res.json()) as SqlResponse<T>;
+      console.log(`CDP ${label}: ${json.result?.length ?? 0} satır, ${Date.now() - started} ms`);
+      return json.result ?? [];
     }
-    if (!res.ok) {
-      const body = (await res.text().catch(() => "")).slice(0, 300);
-      throw new Error(`CDP ${res.status} (anahtar: ${API_KEY.slice(0, 6)}…, ${API_KEY.length} karakter) ${body}`);
-    }
-    return ((await res.json()) as SqlResponse<T>).result ?? [];
+    const body = (await res.text().catch(() => "")).slice(0, 400);
+    last = `CDP ${label} ${res.status} (${Date.now() - started} ms, anahtar: ${API_KEY.slice(0, 6)}…, ${API_KEY.length} karakter) ${body}`;
+    console.warn(last);
+    // Sadece oran sınırı ve geçici ağ geçidi hatalarında tekrar dene; sorgu hatası/zaman aşımı tekrar denenmez
+    if (res.status !== 429 && res.status !== 502 && res.status !== 503) break;
+    await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
   }
-  throw new Error("CDP yanıt vermedi (oran sınırı ya da sunucu hatası)");
+  throw new Error(last || "CDP yanıt vermedi");
 }
 
 // ---------------------------------------------------------------------------
@@ -154,9 +158,9 @@ export function rowsToActivity(addr: string, rows: ActivityRow[], transfers: Tra
 export async function fetchActivity(address: string): Promise<RawActivity> {
   if (!isAddress(address)) throw new Error("Geçersiz adres");
   const addr = address.toLowerCase();
-  const activity = await runSql<ActivityRow>(activitySql(addr));
+  const activity = await runSql<ActivityRow>(activitySql(addr), "activity");
   // Transfer sorgusu ağır olabilir; başarısız olursa işlem istatistikleriyle devam et
-  const transfers = await runSql<TransferRow>(transfersSql(addr)).catch((e) => {
+  const transfers = await runSql<TransferRow>(transfersSql(addr), "transfers").catch((e) => {
     console.warn("transfers query failed", addr, e);
     return [] as TransferRow[];
   });

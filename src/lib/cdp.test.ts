@@ -99,6 +99,6 @@ describe("fetchActivity (sahte fetch)", () => {
   it("anlamlı hata mesajı", async () => {
     vi.stubGlobal("fetch", async () => new Response('{"errorType":"unauthorized"}', { status: 401 }));
     const { fetchActivity } = await import("./cdp");
-    await expect(fetchActivity(ME)).rejects.toThrow(/CDP 401 \(anahtar: test-k…, 8 karakter\)/);
+    await expect(fetchActivity(ME)).rejects.toThrow(/CDP activity 401 .*anahtar: test-k…, 8 karakter/);
   });
 });
