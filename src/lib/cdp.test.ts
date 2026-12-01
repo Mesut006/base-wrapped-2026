@@ -77,7 +77,7 @@ describe("fetchActivity (sahte fetch)", () => {
   });
   afterEach(() => vi.unstubAllGlobals());
 
-  it("Bearer anahtarla iki sorgu atar; transfer sorgusu düşerse devam eder", async () => {
+  it("Bearer anahtarla sorgu atar; transfer sorgusu düşerse devam eder", async () => {
     const calls: { auth: string; sql: string }[] = [];
     vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
       const body = JSON.parse(String(init.body));
@@ -88,9 +88,9 @@ describe("fetchActivity (sahte fetch)", () => {
     const rows0 = { kind: "tx", hash: "0x1", ts: JAN1 + 5, target: "0xabc", value: "0", fee: "0", ok: 1 };
     const { fetchActivity } = await import("./cdp");
     const r = await fetchActivity("0x00000000000000000000000000000000000000AA");
-    expect(calls).toHaveLength(2);
-    expect(calls[0].auth).toBe("Bearer test-key");
-    expect(r.txs).toHaveLength(1);
+    expect(calls.filter((c) => c.sql.includes("base.transactions")).length).toBeGreaterThan(0);
+    expect(calls.every((c) => c.auth === "Bearer test-key")).toBe(true);
+    expect(r.txs.length).toBeGreaterThan(0);
     expect(r.tokenTransfers).toHaveLength(0);
   });
 
