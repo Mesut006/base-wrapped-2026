@@ -154,7 +154,7 @@ function Story({ t, lang, data, viewer, inMiniApp, onReset }: {
     list.push({
       key: "tx", bg: "b2",
       el: (<><p className="lead">{t.s2a}</p><h1 className="huge count">{fmt(s.txCount, lang)}</h1><p className="lead">{t.s2b}</p>
-        <p className="muted">{t.s2fees(s.feesEth < 0.0001 ? "<0.0001" : s.feesEth.toFixed(4))}</p>
+        {s.feesEth > 0 && <p className="muted">{t.s2fees(s.feesEth < 0.0001 ? "<0.0001" : s.feesEth.toFixed(4))}</p>}
         {s.failedTxCount > 0 && <p className="muted small">{t.s2failed(s.failedTxCount)}</p>}</>),
     });
     list.push({

@@ -1,0 +1,104 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { activitySql, rowsToActivity, transfersSql, type ActivityRow, type TransferRow } from "./cdp";
+import { computeStats } from "./stats";
+
+const ME = "0x00000000000000000000000000000000000000aa";
+const PAD = "0x000000000000000000000000" + ME.slice(2);
+const ZPAD = "0x" + "0".repeat(64);
+const OTHER = "0x000000000000000000000000" + "b".repeat(40);
+const JAN1 = 1767225600;
+
+describe("SQL", () => {
+  it("adres ve yıl aralığı sorguya girer", () => {
+    const a = activitySql(ME);
+    expect(a).toContain(`from_address = '${ME}'`);
+    expect(a).toContain(`sender = '${ME}'`);
+    expect(a).toContain("'2026-01-01 00:00:00'");
+    expect(a).toContain("'2027-01-01 00:00:00'");
+    expect(a).toContain("UNION ALL");
+    const t = transfersSql(ME);
+    expect(t).toContain(`has(topics, '${PAD}')`);
+    expect(t).toContain("Transfer(address,address,uint256)");
+  });
+});
+
+describe("rowsToActivity", () => {
+  const rows: ActivityRow[] = [
+    { kind: "tx", hash: "0xA", ts: JAN1 + 10, target: "0x00000000000000000000000000000000000000C1", value: "1000000000000000000", is_call: 0, fee: "0", ok: 1 },
+    { kind: "tx", hash: "0xB", ts: String(JAN1 + 20), target: "0x00000000000000000000000000000000000000c1", value: "0", is_call: 1, fee: "0", ok: 1 },
+    { kind: "tx", hash: "0xC", ts: JAN1 + 30, target: "", value: "0", is_call: 1, fee: "0", ok: 1 }, // deploy
+    { kind: "op", hash: "0xD", ts: JAN1 + 40, target: "", value: "0", is_call: 1, fee: "5000", ok: 0 },
+  ];
+  const transfers: TransferRow[] = [
+    // ERC-20 gönderim
+    { hash: "0xB", ts: JAN1 + 20, contract: "0xTOKEN", sig: "Transfer(address,address,uint256)", n: 3, t2: PAD, t3: OTHER, t4: null },
+    // aynı olayın tekrarı (yinelenen satır) sayılmamalı
+    { hash: "0xB", ts: JAN1 + 20, contract: "0xTOKEN", sig: "Transfer(address,address,uint256)", n: 3, t2: PAD, t3: OTHER, t4: null },
+    // ERC-721 mint, kendi tx'imde
+    { hash: "0xB", ts: JAN1 + 20, contract: "0xNFT", sig: "Transfer(address,address,uint256)", n: 4, t2: ZPAD, t3: PAD, t4: "0x01" },
+    // ERC-1155 mint (operator, from, to)
+    { hash: "0xA", ts: JAN1 + 10, contract: "0x1155", sig: "TransferSingle(address,address,address,uint256,uint256)", n: 4, t2: OTHER, t3: ZPAD, t4: PAD },
+    // spam NFT airdrop: başkasının tx'i
+    { hash: "0xSPAM", ts: JAN1 + 50, contract: "0xSPAMNFT", sig: "Transfer(address,address,uint256)", n: 4, t2: ZPAD, t3: PAD, t4: "0x02" },
+  ];
+
+  it("işlemleri ve transferleri doğru dönüştürür", () => {
+    const r = rowsToActivity(ME, rows, transfers, false);
+    expect(r.isSmartWallet).toBe(true);
+    const byHash = Object.fromEntries(r.txs.map((t) => [t.hash, t]));
+    expect(byHash["0xa"]).toMatchObject({ isContractCall: false, valueWei: 10n ** 18n, to: "0x00000000000000000000000000000000000000c1" });
+    expect(byHash["0xb"].isContractCall).toBe(true);
+    expect(byHash["0xc"]).toMatchObject({ isDeploy: true, to: null });
+    expect(byHash["0xd"]).toMatchObject({ isDeploy: false, isContractCall: false, success: false, feeWei: 5000n });
+    expect(r.tokenTransfers).toHaveLength(1);
+    expect(r.tokenTransfers[0]).toMatchObject({ from: ME, contract: "0xtoken" });
+    expect(r.nftTransfers).toHaveLength(3);
+  });
+
+  it("istatistiklerle uçtan uca", () => {
+    const s = computeStats(rowsToActivity(ME, rows, transfers, false));
+    expect(s.txCount).toBe(3); // 0xD başarısız
+    expect(s.failedTxCount).toBe(1);
+    expect(s.contractsDeployed).toBe(1);
+    expect(s.uniqueContracts).toBe(1);
+    expect(s.nftMints).toBe(2); // spam hariç
+    expect(s.tokensTouched).toBe(1);
+    expect(s.ethSent).toBe(1);
+  });
+});
+
+describe("fetchActivity (sahte fetch)", () => {
+  beforeEach(() => {
+    vi.resetModules();
+    process.env.CDP_CLIENT_API_KEY = ' "test-key" ';
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("Bearer anahtarla iki sorgu atar; transfer sorgusu düşerse devam eder", async () => {
+    const calls: { auth: string; sql: string }[] = [];
+    vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      calls.push({ auth: (init.headers as Record<string, string>).authorization, sql: body.sql });
+      if (body.sql.includes("base.events")) return new Response(JSON.stringify({ errorType: "timed_out" }), { status: 408 });
+      return new Response(JSON.stringify({ result: [rows0] }), { status: 200 });
+    });
+    const rows0 = { kind: "tx", hash: "0x1", ts: JAN1 + 5, target: "0xabc", value: "0", is_call: 1, fee: "0", ok: 1 };
+    const { fetchActivity } = await import("./cdp");
+    const r = await fetchActivity("0x00000000000000000000000000000000000000AA");
+    expect(calls).toHaveLength(2);
+    expect(calls[0].auth).toBe("Bearer test-key");
+    expect(r.txs).toHaveLength(1);
+    expect(r.tokenTransfers).toHaveLength(0);
+  });
+
+  it("geçersiz adresi reddeder (SQL'e girmez)", async () => {
+    const { fetchActivity } = await import("./cdp");
+    await expect(fetchActivity("0xabc' OR 1=1 --")).rejects.toThrow("Geçersiz adres");
+  });
+
+  it("anlamlı hata mesajı", async () => {
+    vi.stubGlobal("fetch", async () => new Response('{"errorType":"unauthorized"}', { status: 401 }));
+    const { fetchActivity } = await import("./cdp");
+    await expect(fetchActivity(ME)).rejects.toThrow(/CDP 401 \(anahtar: test-k…, 8 karakter\)/);
+  });
+});

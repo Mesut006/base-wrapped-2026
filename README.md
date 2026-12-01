@@ -9,14 +9,14 @@ Base App ve Farcaster içinde **mini app** olarak, normal tarayıcıda da web si
 ## Nasıl çalışır
 
 ```
-Cüzdan ──► /api/wrapped ──► Blockscout (Base) ──► istatistik + persona + rozet uygunluğu
+Cüzdan ──► /api/wrapped ──► Coinbase CDP SQL API ──► istatistik + persona + rozet uygunluğu
                                                           │
 Rozet al ─► /api/claim ──► sunucu EIP-712 imzası ─────────┘
             │
             └─► BaseWrappedBadges.claim(ids, deadline, imza)  →  rozetler mint edilir
 ```
 
-- **Veri:** Etherscan, Base için ücretsiz API'yi kapattığı için [Blockscout](https://base.blockscout.com) kullanılıyor. Normal cüzdanlarda gönderilen işlemler, smart wallet'larda (Base Account) ERC-4337 user operation'ları sayılır.
+- **Veri:** Etherscan ve Blockscout Base verisini artık ücretli veriyor; bu yüzden Coinbase'in [CDP SQL API](https://docs.cdp.coinbase.com/data/sql-api)'si kullanılıyor (ayda 1.000 sorgu ücretsiz, cüzdan başına 2 sorgu, sonuçlar 6 saat önbellekte). Normal cüzdanlarda gönderilen işlemler, smart wallet'larda (Base Account) ERC-4337 user operation'ları sayılır.
 - **Spam koruması:** NFT mint sayısına sadece kullanıcının kendi başlattığı işlemlerdeki mint'ler, token sayısına sadece gönderilen token'lar girer. Airdrop spam'i sayılmaz.
 - **Rozet güvenliği:** Uygunluk sunucuda hesaplanır ve imzalanır. Kontrat imzayı `msg.sender`'a bağlar, yani bir imzayı sadece o cüzdan kullanabilir. Rozetler devredilemez (soulbound) ve her rozet cüzdan başına bir kez alınır.
 
@@ -46,7 +46,7 @@ contracts/BaseWrappedBadges.sol   Rozet kontratı (ERC-1155, soulbound, EIP-712 
 contracts/test/                   Kontrat testleri (bellek içi EVM)
 scripts/compile.mjs               solc ile derleme → contracts/out + src/lib/badgesAbi.ts
 scripts/deploy.mjs                Deploy (Base Sepolia / Base)
-src/lib/blockscout.ts             Zincir verisini çeken katman
+src/lib/cdp.ts                    Zincir verisini çeken katman (CDP SQL)
 src/lib/stats.ts                  İstatistik hesaplama (saf fonksiyon, testli)
 src/lib/badges.ts                 Rozetler ve persona kuralları
 src/app/WrappedApp.tsx            Hikaye arayüzü, claim ve paylaşım

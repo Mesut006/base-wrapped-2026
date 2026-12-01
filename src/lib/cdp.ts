@@ -1,0 +1,181 @@
+import "server-only";
+import { isAddress } from "viem";
+import type { ActivityTx, NftTransfer, RawActivity, TokenTransfer } from "./types";
+import { YEAR } from "./types";
+
+/**
+ * Base zincir verisi: Coinbase CDP SQL API.
+ * https://docs.cdp.coinbase.com/data/sql-api
+ *
+ * CDP_CLIENT_API_KEY: CDP Portal → API Keys → Client API Key (ücretsiz).
+ * Ayda 1.000 sorgu ücretsiz; bir cüzdan için 2 sorgu atılır ve sonuç önbelleğe alınır.
+ */
+const ENDPOINT = process.env.CDP_SQL_URL || "https://api.cdp.coinbase.com/platform/v2/data/query/run";
+const API_KEY = process.env.CDP_CLIENT_API_KEY?.trim().replace(/^["']|["']$/g, "") || undefined;
+const MAX_ROWS = 50_000;
+
+const FROM = `'${YEAR}-01-01 00:00:00'`;
+const TO = `'${YEAR + 1}-01-01 00:00:00'`;
+
+const TRANSFER = "Transfer(address,address,uint256)"; // ERC-20 (3 topic) ve ERC-721 (4 topic)
+const TRANSFER_SINGLE = "TransferSingle(address,address,address,uint256,uint256)"; // ERC-1155
+const ZERO = "0x0000000000000000000000000000000000000000";
+
+interface SqlResponse<T> {
+  result: T[];
+  metadata?: { rowCount?: number };
+}
+
+export async function runSql<T>(sql: string): Promise<T[]> {
+  if (!API_KEY) throw new Error("CDP_CLIENT_API_KEY tanımlı değil");
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const res = await fetch(ENDPOINT, {
+      method: "POST",
+      headers: { authorization: `Bearer ${API_KEY}`, "content-type": "application/json" },
+      body: JSON.stringify({ sql, cache: { maxAgeMs: 900_000 } }),
+      cache: "no-store",
+    });
+    if (res.status === 429 || res.status >= 500) {
+      await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
+      continue;
+    }
+    if (!res.ok) {
+      const body = (await res.text().catch(() => "")).slice(0, 300);
+      throw new Error(`CDP ${res.status} (anahtar: ${API_KEY.slice(0, 6)}…, ${API_KEY.length} karakter) ${body}`);
+    }
+    return ((await res.json()) as SqlResponse<T>).result ?? [];
+  }
+  throw new Error("CDP yanıt vermedi (oran sınırı ya da sunucu hatası)");
+}
+
+// ---------------------------------------------------------------------------
+// Sorgular (adres önceden isAddress ile doğrulanır ve küçük harfe çevrilir; SQL'e başka girdi girmez)
+// ---------------------------------------------------------------------------
+
+export function activitySql(addr: string) {
+  return `
+SELECT 'tx' AS kind, transaction_hash AS hash, toUnixTimestamp(timestamp) AS ts, to_address AS target,
+       value, toUInt8(length(input) > 2) AS is_call, '0' AS fee, toUInt8(1) AS ok
+FROM base.transactions
+WHERE from_address = '${addr}' AND timestamp >= ${FROM} AND timestamp < ${TO} AND action = 1
+UNION ALL
+SELECT 'op' AS kind, transaction_hash AS hash, toUnixTimestamp(block_timestamp) AS ts, '' AS target,
+       '0' AS value, toUInt8(1) AS is_call, actual_gas_cost AS fee, toUInt8(success = 'success') AS ok
+FROM base.decoded_user_operations
+WHERE sender = '${addr}' AND block_timestamp >= ${FROM} AND block_timestamp < ${TO} AND action = 1
+LIMIT ${MAX_ROWS}`.trim();
+}
+
+export function transfersSql(addr: string) {
+  const padded = "0x000000000000000000000000" + addr.slice(2);
+  return `
+SELECT transaction_hash AS hash, toUnixTimestamp(block_timestamp) AS ts, address AS contract,
+       event_signature AS sig, length(topics) AS n, topics[2] AS t2, topics[3] AS t3, topics[4] AS t4
+FROM base.events
+WHERE event_signature IN ('${TRANSFER}', '${TRANSFER_SINGLE}')
+  AND block_timestamp >= ${FROM} AND block_timestamp < ${TO}
+  AND has(topics, '${padded}')
+  AND action = 'added'
+LIMIT ${MAX_ROWS}`.trim();
+}
+
+// ---------------------------------------------------------------------------
+// Satır → model dönüşümü
+// ---------------------------------------------------------------------------
+
+export interface ActivityRow {
+  kind: "tx" | "op";
+  hash: string;
+  ts: number | string;
+  target: string | null;
+  value: string | number | null;
+  is_call: number | string;
+  fee: string | number | null;
+  ok: number | string;
+}
+
+export interface TransferRow {
+  hash: string;
+  ts: number | string;
+  contract: string;
+  sig: string;
+  n: number | string;
+  t2: string | null;
+  t3: string | null;
+  t4: string | null;
+}
+
+const big = (v: string | number | null | undefined) => {
+  try {
+    return BigInt(String(v ?? "0").split(".")[0] || "0");
+  } catch {
+    return 0n;
+  }
+};
+const topicAddr = (t: string | null) => (t && t.length >= 42 ? ("0x" + t.slice(-40)).toLowerCase() : ZERO);
+
+export function rowsToActivity(addr: string, rows: ActivityRow[], transfers: TransferRow[], truncated: boolean): RawActivity {
+  const txs: ActivityTx[] = rows.map((r) => {
+    const target = r.target ? String(r.target).toLowerCase() : "";
+    const isOp = r.kind === "op";
+    return {
+      hash: String(r.hash).toLowerCase(),
+      timestamp: Number(r.ts),
+      to: target || null,
+      // Smart wallet user op'larında hedef uygulama bu tablodan görünmüyor; kontrat istatistiğine katmıyoruz
+      isContractCall: !isOp && Number(r.is_call) === 1 && !!target,
+      isDeploy: !isOp && !target,
+      success: Number(r.ok) === 1,
+      feeWei: big(r.fee),
+      valueWei: big(r.value),
+    };
+  });
+
+  const tokenTransfers: TokenTransfer[] = [];
+  const nftTransfers: NftTransfer[] = [];
+  const seen = new Set<string>();
+  for (const t of transfers) {
+    const n = Number(t.n);
+    const single = t.sig === TRANSFER_SINGLE;
+    const from = single ? topicAddr(t.t3) : topicAddr(t.t2);
+    const to = single ? topicAddr(t.t4) : topicAddr(t.t3);
+    const key = `${t.hash}:${t.contract}:${from}:${to}:${single ? "" : t.t4}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const base = { hash: String(t.hash).toLowerCase(), timestamp: Number(t.ts), from, to, contract: String(t.contract).toLowerCase() };
+    if (single || n === 4) nftTransfers.push({ ...base, name: "NFT" });
+    else if (n === 3) tokenTransfers.push({ ...base, symbol: "?" });
+  }
+
+  return { address: addr, isSmartWallet: rows.some((r) => r.kind === "op"), txs, tokenTransfers, nftTransfers, truncated };
+}
+
+/** Bir cüzdanın 2026 aktivitesini çeker (2 SQL sorgusu) */
+export async function fetchActivity(address: string): Promise<RawActivity> {
+  if (!isAddress(address)) throw new Error("Geçersiz adres");
+  const addr = address.toLowerCase();
+  const activity = await runSql<ActivityRow>(activitySql(addr));
+  // Transfer sorgusu ağır olabilir; başarısız olursa işlem istatistikleriyle devam et
+  const transfers = await runSql<TransferRow>(transfersSql(addr)).catch((e) => {
+    console.warn("transfers query failed", addr, e);
+    return [] as TransferRow[];
+  });
+  return rowsToActivity(addr, activity, transfers, activity.length >= MAX_ROWS || transfers.length >= MAX_ROWS);
+}
+
+// ---------------------------------------------------------------------------
+// Bilinen Base kontratları (ad göstermek için). Bilinmeyenler kısaltılmış adresle gösterilir.
+// ---------------------------------------------------------------------------
+
+const KNOWN: Record<string, string> = {
+  "0x4200000000000000000000000000000000000006": "WETH",
+  "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913": "USDC",
+  "0x2626664c2603336e57b271c5c0b26f421741e481": "Uniswap",
+  "0x3fc91a3afd70395cd496c647d5a6cc9d4b2b7fad": "Uniswap",
+  "0x6ff5693b99212da76ad316178a184ab56d299b43": "Uniswap",
+  "0xcf77a3ba9a5ca399b7c97c74d54e5b1beb874e43": "Aerodrome",
+};
+
+export function knownName(address: string): string | null {
+  return KNOWN[address.toLowerCase()] ?? null;
+}
