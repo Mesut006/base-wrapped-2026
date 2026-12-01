@@ -127,7 +127,7 @@ WHERE event_signature IN ('${TRANSFER}', '${TRANSFER_SINGLE}')
 LIMIT ${MAX_ROWS}`.trim();
 }
 
-const isTooBig = (e: unknown) => /data limit|exceeded|memory|timed?_?out|timeout|408|504/i.test(String((e as Error)?.message ?? e));
+const isTooBig = (e: unknown) => /limit|exceed|scanned more|memory|timed?_?out|timeout| 408 | 504 /i.test(String((e as Error)?.message ?? e));
 const MIN_SPAN_S = 14 * 86400;
 
 /**
