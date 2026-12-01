@@ -16,6 +16,7 @@ describe("SQL", () => {
     expect(a).toContain("'2026-01-01 00:00:00'");
     expect(a).toContain("'2027-01-01 00:00:00'");
     expect(a).toContain("UNION ALL");
+    expect(a).not.toContain("input");
     const t = transfersSql(ME);
     expect(t).toContain(`has(topics, '${PAD}')`);
     expect(t).toContain("Transfer(address,address,uint256)");
@@ -24,10 +25,10 @@ describe("SQL", () => {
 
 describe("rowsToActivity", () => {
   const rows: ActivityRow[] = [
-    { kind: "tx", hash: "0xA", ts: JAN1 + 10, target: "0x00000000000000000000000000000000000000C1", value: "1000000000000000000", is_call: 0, fee: "0", ok: 1 },
-    { kind: "tx", hash: "0xB", ts: String(JAN1 + 20), target: "0x00000000000000000000000000000000000000c1", value: "0", is_call: 1, fee: "0", ok: 1 },
-    { kind: "tx", hash: "0xC", ts: JAN1 + 30, target: "", value: "0", is_call: 1, fee: "0", ok: 1 }, // deploy
-    { kind: "op", hash: "0xD", ts: JAN1 + 40, target: "", value: "0", is_call: 1, fee: "5000", ok: 0 },
+    { kind: "tx", hash: "0xA", ts: JAN1 + 10, target: "0x00000000000000000000000000000000000000C1", value: "1000000000000000000", fee: "0", ok: 1 },
+    { kind: "tx", hash: "0xB", ts: String(JAN1 + 20), target: "0x00000000000000000000000000000000000000c1", value: "0", fee: "0", ok: 1 },
+    { kind: "tx", hash: "0xC", ts: JAN1 + 30, target: "", value: "0", fee: "0", ok: 1 }, // deploy
+    { kind: "op", hash: "0xD", ts: JAN1 + 40, target: "", value: "0", fee: "5000", ok: 0 },
   ];
   const transfers: TransferRow[] = [
     // ERC-20 gönderim
@@ -46,7 +47,7 @@ describe("rowsToActivity", () => {
     const r = rowsToActivity(ME, rows, transfers, false);
     expect(r.isSmartWallet).toBe(true);
     const byHash = Object.fromEntries(r.txs.map((t) => [t.hash, t]));
-    expect(byHash["0xa"]).toMatchObject({ isContractCall: false, valueWei: 10n ** 18n, to: "0x00000000000000000000000000000000000000c1" });
+    expect(byHash["0xa"]).toMatchObject({ isContractCall: true, valueWei: 10n ** 18n, to: "0x00000000000000000000000000000000000000c1" });
     expect(byHash["0xb"].isContractCall).toBe(true);
     expect(byHash["0xc"]).toMatchObject({ isDeploy: true, to: null });
     expect(byHash["0xd"]).toMatchObject({ isDeploy: false, isContractCall: false, success: false, feeWei: 5000n });
@@ -81,10 +82,10 @@ describe("fetchActivity (sahte fetch)", () => {
     vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
       const body = JSON.parse(String(init.body));
       calls.push({ auth: (init.headers as Record<string, string>).authorization, sql: body.sql });
-      if (body.sql.includes("base.events")) return new Response(JSON.stringify({ errorType: "timed_out" }), { status: 408 });
+      if (body.sql.includes("base.events")) return new Response(JSON.stringify({ errorType: "internal_server_error" }), { status: 500 });
       return new Response(JSON.stringify({ result: [rows0] }), { status: 200 });
     });
-    const rows0 = { kind: "tx", hash: "0x1", ts: JAN1 + 5, target: "0xabc", value: "0", is_call: 1, fee: "0", ok: 1 };
+    const rows0 = { kind: "tx", hash: "0x1", ts: JAN1 + 5, target: "0xabc", value: "0", fee: "0", ok: 1 };
     const { fetchActivity } = await import("./cdp");
     const r = await fetchActivity("0x00000000000000000000000000000000000000AA");
     expect(calls).toHaveLength(2);
@@ -128,6 +129,26 @@ describe("fetchActivity (sahte fetch)", () => {
     expect(payload.uris?.[0] ?? payload.uri).toContain("POST api.cdp.coinbase.com/platform/v2/data/query/run");
   });
 
+  it("veri sınırına takılınca aralığı bölüp tekrar dener", async () => {
+    const seen: string[] = [];
+    vi.stubGlobal("fetch", async (_u: string, init: RequestInit) => {
+      const sql: string = JSON.parse(String(init.body)).sql;
+      const from = sql.match(/timestamp >= '([^']+)'/)![1];
+      const to = sql.match(/timestamp < '([^']+)'/)![1];
+      seen.push(`${from}|${to}`);
+      // Tam yıl çok büyük; 6 aylık ve daha kısa aralıklar çalışır
+      if (from.startsWith("2026-01-01") && to.startsWith("2027")) {
+        return new Response('{"errorMessage":"query exceeded the per-query data limit (93.13 GiB)"}', { status: 400 });
+      }
+      if (sql.includes("base.events")) return new Response(JSON.stringify({ result: [] }), { status: 200 });
+      return new Response(JSON.stringify({ result: [{ kind: "tx", hash: `0x${seen.length}`, ts: JAN1 + 1, target: "0xabc", value: "0", fee: "0", ok: 1 }] }), { status: 200 });
+    });
+    const { fetchActivity } = await import("./cdp");
+    const r = await fetchActivity(ME);
+    expect(r.txs).toHaveLength(2); // iki yarıdan birer satır
+    expect(seen.filter((x) => x.startsWith("2026-01-01 00:00:00|2027"))).toHaveLength(2); // activity + transfers ilk deneme
+  });
+
   it("geçersiz adresi reddeder (SQL'e girmez)", async () => {
     const { fetchActivity } = await import("./cdp");
     await expect(fetchActivity("0xabc' OR 1=1 --")).rejects.toThrow("Geçersiz adres");
@@ -136,6 +157,6 @@ describe("fetchActivity (sahte fetch)", () => {
   it("anlamlı hata mesajı", async () => {
     vi.stubGlobal("fetch", async () => new Response('{"errorType":"unauthorized"}', { status: 401 }));
     const { fetchActivity } = await import("./cdp");
-    await expect(fetchActivity(ME)).rejects.toThrow(/CDP activity 401 .*client key: test-k…, 8 karakter/);
+    await expect(fetchActivity(ME)).rejects.toThrow(/CDP activity .* 401 .*client key: test-k…, 8 karakter/);
   });
 });

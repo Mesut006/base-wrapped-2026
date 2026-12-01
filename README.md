@@ -32,7 +32,7 @@ Rozet al ─► /api/claim ──► sunucu EIP-712 imzası ──────�
 | 6 | 🔥 Seri | 7 gün üst üste işlem |
 | 7 | 🛠️ Builder | En az 1 kontrat deploy |
 | 8 | 🖼️ Koleksiyoncu | 5+ NFT mint |
-| 9 | 🧭 Kaşif | 25+ farklı kontrat |
+| 9 | 🧭 Kaşif | 25+ farklı adresle etkileşim |
 | 10 | 🪙 Token Avcısı | 10+ farklı token gönderimi |
 | 11 | 🌅 Erkenci | Yılın ilk işlemi Ocak'ta |
 | 12 | 🦉 Gece Kuşu | İşlemlerin %25'inden fazlası 00:00–05:00 arası |

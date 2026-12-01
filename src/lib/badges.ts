@@ -84,7 +84,7 @@ export const BADGES: BadgeDef[] = [
     id: 9,
     emoji: "🧭",
     name: { tr: "Kaşif", en: "Explorer" },
-    description: { tr: "25+ farklı kontratla etkileşime girdin", en: "Interacted with 25+ different contracts" },
+    description: { tr: "25+ farklı adresle etkileşime girdin", en: "Interacted with 25+ different addresses" },
     eligible: (s) => s.uniqueContracts >= 25,
     progress: (s) => [s.uniqueContracts, 25],
   },

@@ -55,8 +55,11 @@ function keyInfo() {
 }
 const MAX_ROWS = 50_000;
 
-const FROM = `'${YEAR}-01-01 00:00:00'`;
-const TO = `'${YEAR + 1}-01-01 00:00:00'`;
+const YEAR_START_S = Date.UTC(YEAR, 0, 1) / 1000;
+const YEAR_END_S = Date.UTC(YEAR + 1, 0, 1) / 1000;
+
+/** Unix saniye → CDP'nin beklediği 'YYYY-MM-DD HH:MM:SS' (UTC) */
+const sqlTime = (s: number) => `'${new Date(s * 1000).toISOString().slice(0, 19).replace("T", " ")}'`;
 
 const TRANSFER = "Transfer(address,address,uint256)"; // ERC-20 (3 topic) ve ERC-721 (4 topic)
 const TRANSFER_SINGLE = "TransferSingle(address,address,address,uint256,uint256)"; // ERC-1155
@@ -96,31 +99,58 @@ export async function runSql<T>(sql: string, label = "query"): Promise<T[]> {
 // Sorgular (adres önceden isAddress ile doğrulanır ve küçük harfe çevrilir; SQL'e başka girdi girmez)
 // ---------------------------------------------------------------------------
 
-export function activitySql(addr: string) {
+// Sütunlar bilinçli olarak az tutuldu (ör. büyük "input" sütunu okunmuyor): CDP sorgu başına okunan veriyi sınırlıyor.
+export function activitySql(addr: string, from = YEAR_START_S, to = YEAR_END_S) {
   return `
 SELECT 'tx' AS kind, transaction_hash AS hash, toUnixTimestamp(timestamp) AS ts, to_address AS target,
-       value, toUInt8(length(input) > 2) AS is_call, '0' AS fee, toUInt8(1) AS ok
+       value, '0' AS fee, toUInt8(1) AS ok
 FROM base.transactions
-WHERE from_address = '${addr}' AND timestamp >= ${FROM} AND timestamp < ${TO} AND action = 1
+WHERE from_address = '${addr}' AND timestamp >= ${sqlTime(from)} AND timestamp < ${sqlTime(to)} AND action = 1
 UNION ALL
 SELECT 'op' AS kind, transaction_hash AS hash, toUnixTimestamp(block_timestamp) AS ts, '' AS target,
-       '0' AS value, toUInt8(1) AS is_call, actual_gas_cost AS fee, toUInt8(success = 'success') AS ok
+       '0' AS value, actual_gas_cost AS fee, toUInt8(success = 'success') AS ok
 FROM base.decoded_user_operations
-WHERE sender = '${addr}' AND block_timestamp >= ${FROM} AND block_timestamp < ${TO} AND action = 1
+WHERE sender = '${addr}' AND block_timestamp >= ${sqlTime(from)} AND block_timestamp < ${sqlTime(to)} AND action = 1
 LIMIT ${MAX_ROWS}`.trim();
 }
 
-export function transfersSql(addr: string) {
+export function transfersSql(addr: string, from = YEAR_START_S, to = YEAR_END_S) {
   const padded = "0x000000000000000000000000" + addr.slice(2);
   return `
 SELECT transaction_hash AS hash, toUnixTimestamp(block_timestamp) AS ts, address AS contract,
        event_signature AS sig, length(topics) AS n, topics[2] AS t2, topics[3] AS t3, topics[4] AS t4
 FROM base.events
 WHERE event_signature IN ('${TRANSFER}', '${TRANSFER_SINGLE}')
-  AND block_timestamp >= ${FROM} AND block_timestamp < ${TO}
+  AND block_timestamp >= ${sqlTime(from)} AND block_timestamp < ${sqlTime(to)}
   AND has(topics, '${padded}')
   AND action = 'added'
 LIMIT ${MAX_ROWS}`.trim();
+}
+
+const isTooBig = (e: unknown) => /data limit|exceeded|memory|timed?_?out|timeout|408|504/i.test(String((e as Error)?.message ?? e));
+const MIN_SPAN_S = 14 * 86400;
+
+/**
+ * Sorguyu önce tüm yıl için dener; CDP veri/süre sınırına takılırsa aralığı ikiye bölüp tekrar dener.
+ * Az aktif cüzdanlar tek sorguda biter; sadece gerektiğinde daha fazla sorgu atılır.
+ */
+async function rangedQuery<T>(
+  label: string,
+  build: (from: number, to: number) => string,
+  from = YEAR_START_S,
+  to = YEAR_END_S,
+  stats = { queries: 0 },
+): Promise<T[]> {
+  stats.queries++;
+  try {
+    return await runSql<T>(build(from, to), `${label} ${sqlTime(from)}…`);
+  } catch (e) {
+    if (!isTooBig(e) || to - from <= MIN_SPAN_S || stats.queries > 40) throw e;
+    const mid = Math.floor((from + to) / 2);
+    const left = await rangedQuery<T>(label, build, from, mid, stats);
+    const right = await rangedQuery<T>(label, build, mid, to, stats);
+    return left.concat(right);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -133,7 +163,6 @@ export interface ActivityRow {
   ts: number | string;
   target: string | null;
   value: string | number | null;
-  is_call: number | string;
   fee: string | number | null;
   ok: number | string;
 }
@@ -166,8 +195,9 @@ export function rowsToActivity(addr: string, rows: ActivityRow[], transfers: Tra
       hash: String(r.hash).toLowerCase(),
       timestamp: Number(r.ts),
       to: target || null,
-      // Smart wallet user op'larında hedef uygulama bu tablodan görünmüyor; kontrat istatistiğine katmıyoruz
-      isContractCall: !isOp && Number(r.is_call) === 1 && !!target,
+      // "input" okunmadığı için her hedef adres bir etkileşim sayılır (kontrat ya da kişi).
+      // Smart wallet user op'larında hedef bu tablodan görünmüyor.
+      isContractCall: !isOp && !!target,
       isDeploy: !isOp && !target,
       success: Number(r.ok) === 1,
       feeWei: big(r.fee),
@@ -198,13 +228,15 @@ export function rowsToActivity(addr: string, rows: ActivityRow[], transfers: Tra
 export async function fetchActivity(address: string): Promise<RawActivity> {
   if (!isAddress(address)) throw new Error("Geçersiz adres");
   const addr = address.toLowerCase();
-  const activity = await runSql<ActivityRow>(activitySql(addr), "activity");
+  const activity = await rangedQuery<ActivityRow>("activity", (f, t) => activitySql(addr, f, t));
   // Transfer sorgusu ağır olabilir; başarısız olursa işlem istatistikleriyle devam et
-  const transfers = await runSql<TransferRow>(transfersSql(addr), "transfers").catch((e) => {
+  // Hiç işlemi olmayan cüzdan için transfer sorgusuna gerek yok (kota tasarrufu)
+  const transfers = (activity.length === 0 ? Promise.resolve([] as TransferRow[]) : rangedQuery<TransferRow>("transfers", (f, t) => transfersSql(addr, f, t))).catch((e) => {
     console.warn("transfers query failed", addr, e);
     return [] as TransferRow[];
   });
-  return rowsToActivity(addr, activity, transfers, activity.length >= MAX_ROWS || transfers.length >= MAX_ROWS);
+  const tr = await transfers;
+  return rowsToActivity(addr, activity, tr, activity.length >= MAX_ROWS || tr.length >= MAX_ROWS);
 }
 
 // ---------------------------------------------------------------------------
