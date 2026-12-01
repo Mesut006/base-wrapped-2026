@@ -21,7 +21,9 @@ const optionalStubs = [
 
 const nextConfig: NextConfig = {
   // OG görselleri için gömülü fontlar serverless pakete dahil edilsin
-  outputFileTracingIncludes: { "/api/**/*": ["./assets/fonts/**"] },
+  outputFileTracingIncludes: {
+    "/api/**/*": ["./assets/fonts/**", "./node_modules/@fontsource/unbounded/files/*.woff", "./node_modules/@fontsource/manrope/files/*.woff"],
+  },
   webpack(config) {
     config.resolve.alias = { ...config.resolve.alias, ...Object.fromEntries(optionalStubs.map((m) => [m, false])) };
     return config;
