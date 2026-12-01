@@ -5,7 +5,7 @@ import { error, json, parseAddress, parseTz } from "@/lib/http";
 import type { Hex } from "viem";
 
 export const runtime = "nodejs";
-export const maxDuration = 60;
+export const maxDuration = 120;
 
 /**
  * Cüzdanın hak ettiği rozetler için EIP-712 claim imzası döner.

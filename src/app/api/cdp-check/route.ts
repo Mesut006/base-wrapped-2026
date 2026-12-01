@@ -3,7 +3,7 @@ import { parseAddress } from "@/lib/http";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-export const maxDuration = 60;
+export const maxDuration = 120;
 
 /** GEÇİCİ teşhis sayfası: veri katmanını önbelleksiz çalıştırır ve özetler. Sorun çözülünce silinecek. */
 export async function GET(req: Request) {

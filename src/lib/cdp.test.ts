@@ -129,24 +129,27 @@ describe("fetchActivity (sahte fetch)", () => {
     expect(payload.uris?.[0] ?? payload.uri).toContain("POST api.cdp.coinbase.com/platform/v2/data/query/run");
   });
 
-  it("veri sınırına takılınca aralığı bölüp tekrar dener", async () => {
+  it("yılı çeyreklere böler, sınıra takılan parçayı tekrar böler", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-01T00:00:00Z"));
     const seen: string[] = [];
     vi.stubGlobal("fetch", async (_u: string, init: RequestInit) => {
       const sql: string = JSON.parse(String(init.body)).sql;
       const from = sql.match(/timestamp >= '([^']+)'/)![1];
       const to = sql.match(/timestamp < '([^']+)'/)![1];
-      seen.push(`${from}|${to}`);
-      // Tam yıl çok büyük; 6 aylık ve daha kısa aralıklar çalışır
-      if (from.startsWith("2026-01-01") && to.startsWith("2027")) {
-        return new Response('{"errorMessage":"query exceeded the per-query data limit (93.13 GiB)"}', { status: 400 });
-      }
       if (sql.includes("base.events")) return new Response(JSON.stringify({ result: [] }), { status: 200 });
-      return new Response(JSON.stringify({ result: [{ kind: "tx", hash: `0x${seen.length}`, ts: JAN1 + 1, target: "0xabc", value: "0", fee: "0", ok: 1 }] }), { status: 200 });
+      seen.push(`${from}|${to}`);
+      // 1. çeyrek çok büyük; ikiye bölününce çalışır
+      if (from.startsWith("2026-01-01") && to.startsWith("2026-04-01")) {
+        return new Response('{"errorMessage":"Query scanned more data than the per-query limit allows (limit: 93.13 GiB)"}', { status: 400 });
+      }
+      return new Response(JSON.stringify({ result: [{ kind: "tx", hash: `0x${from}`, ts: JAN1 + 1, target: "0xabc", value: "0", fee: "0", ok: 1 }] }), { status: 200 });
     });
     const { fetchActivity } = await import("./cdp");
     const r = await fetchActivity(ME);
-    expect(r.txs).toHaveLength(2); // iki yarıdan birer satır
-    expect(seen.filter((x) => x.startsWith("2026-01-01 00:00:00|2027"))).toHaveLength(2); // activity + transfers ilk deneme
+    vi.useRealTimers();
+    expect(seen).toHaveLength(6); // 4 çeyrek + 1. çeyreğin iki yarısı
+    expect(r.txs).toHaveLength(5);
   });
 
   it("geçersiz adresi reddeder (SQL'e girmez)", async () => {

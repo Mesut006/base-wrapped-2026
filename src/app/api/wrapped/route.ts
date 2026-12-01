@@ -2,7 +2,7 @@ import { getWrapped } from "@/lib/wrapped";
 import { error, json, parseAddress, parseTz } from "@/lib/http";
 
 export const runtime = "nodejs";
-export const maxDuration = 60;
+export const maxDuration = 120;
 
 export async function GET(req: Request) {
   const url = new URL(req.url);

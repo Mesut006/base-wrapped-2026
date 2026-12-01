@@ -131,26 +131,29 @@ const isTooBig = (e: unknown) => /limit|exceed|scanned more|memory|timed?_?out|t
 const MIN_SPAN_S = 14 * 86400;
 
 /**
- * Sorguyu önce tüm yıl için dener; CDP veri/süre sınırına takılırsa aralığı ikiye bölüp tekrar dener.
- * Az aktif cüzdanlar tek sorguda biter; sadece gerektiğinde daha fazla sorgu atılır.
+ * Bir yıllık Base verisi CDP'nin sorgu başına veri sınırını (~93 GiB) aşıyor.
+ * Bu yüzden yıl çeyreklere bölünüp paralel sorgulanır; bir parça yine sınıra takılırsa o parça ikiye bölünür.
  */
-async function rangedQuery<T>(
-  label: string,
-  build: (from: number, to: number) => string,
-  from = YEAR_START_S,
-  to = YEAR_END_S,
-  stats = { queries: 0 },
-): Promise<T[]> {
-  stats.queries++;
-  try {
-    return await runSql<T>(build(from, to), `${label} ${sqlTime(from)}…`);
-  } catch (e) {
-    if (!isTooBig(e) || to - from <= MIN_SPAN_S || stats.queries > 40) throw e;
-    const mid = Math.floor((from + to) / 2);
-    const left = await rangedQuery<T>(label, build, from, mid, stats);
-    const right = await rangedQuery<T>(label, build, mid, to, stats);
-    return left.concat(right);
-  }
+async function rangedQuery<T>(label: string, build: (from: number, to: number) => string): Promise<T[]> {
+  const stats = { queries: 0 };
+  const run = async (from: number, to: number): Promise<T[]> => {
+    stats.queries++;
+    try {
+      return await runSql<T>(build(from, to), `${label} ${sqlTime(from)}…`);
+    } catch (e) {
+      if (!isTooBig(e) || to - from <= MIN_SPAN_S || stats.queries > 40) throw e;
+      const mid = Math.floor((from + to) / 2);
+      const [l, r] = await Promise.all([run(from, mid), run(mid, to)]);
+      return l.concat(r);
+    }
+  };
+  const bounds = [0, 3, 6, 9, 12].map((m) => Date.UTC(YEAR, m, 1) / 1000);
+  // Yılın henüz gelmemiş kısmını sorgulama (kota tasarrufu)
+  const now = Math.floor(Date.now() / 1000);
+  const parts = bounds.slice(0, -1).map((f, i) => [f, bounds[i + 1]] as const).filter(([f]) => f <= now);
+  const results = await Promise.all(parts.map(([f, t]) => run(f, t)));
+  console.log(`CDP ${label}: ${stats.queries} sorgu`);
+  return results.flat();
 }
 
 // ---------------------------------------------------------------------------
