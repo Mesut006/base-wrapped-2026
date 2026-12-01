@@ -1,5 +1,7 @@
 import "server-only";
 import { isAddress } from "viem";
+import { generateJwt } from "@coinbase/cdp-sdk/auth";
+import { createPrivateKey } from "node:crypto";
 import type { ActivityTx, NftTransfer, RawActivity, TokenTransfer } from "./types";
 import { YEAR } from "./types";
 
@@ -7,11 +9,50 @@ import { YEAR } from "./types";
  * Base zincir verisi: Coinbase CDP SQL API.
  * https://docs.cdp.coinbase.com/data/sql-api
  *
- * CDP_CLIENT_API_KEY: CDP Portal → API Keys → Client API Key (ücretsiz).
+ * Yetkilendirme: CDP Portal → API Keys → Secret API key. İki değer gerekir:
+ *   CDP_API_KEY_ID      (anahtar adı / id)
+ *   CDP_API_KEY_SECRET  (gizli anahtar)
+ * Her istek için kısa ömürlü bir JWT üretilir (uç nokta bunu istiyor; Client API key ile 500 dönüyor).
  * Ayda 1.000 sorgu ücretsiz; bir cüzdan için 2 sorgu atılır ve sonuç önbelleğe alınır.
  */
 const ENDPOINT = process.env.CDP_SQL_URL || "https://api.cdp.coinbase.com/platform/v2/data/query/run";
-const API_KEY = process.env.CDP_CLIENT_API_KEY?.trim().replace(/^["']|["']$/g, "") || undefined;
+const clean = (v?: string) => v?.trim().replace(/^["']|["']$/g, "") || undefined;
+const KEY_ID = clean(process.env.CDP_API_KEY_ID);
+// Vercel'e yapıştırılan PEM anahtarlarında satır sonları "\n" olarak gelebilir
+const KEY_SECRET = normalizeSecret(clean(process.env.CDP_API_KEY_SECRET)?.replace(/\\n/g, "\n"));
+const CLIENT_KEY = clean(process.env.CDP_CLIENT_API_KEY);
+
+/** Eski tip "BEGIN EC PRIVATE KEY" anahtarlarını SDK'nın beklediği PKCS#8 biçimine çevirir */
+function normalizeSecret(secret?: string) {
+  if (!secret || !secret.includes("BEGIN EC PRIVATE KEY")) return secret;
+  try {
+    return createPrivateKey(secret).export({ type: "pkcs8", format: "pem" }).toString();
+  } catch {
+    return secret;
+  }
+}
+
+async function authHeader(): Promise<string> {
+  if (KEY_ID && KEY_SECRET) {
+    const u = new URL(ENDPOINT);
+    const jwt = await generateJwt({
+      apiKeyId: KEY_ID,
+      apiKeySecret: KEY_SECRET,
+      requestMethod: "POST",
+      requestHost: u.host,
+      requestPath: u.pathname,
+      expiresIn: 120,
+    });
+    return `Bearer ${jwt}`;
+  }
+  if (CLIENT_KEY) return `Bearer ${CLIENT_KEY}`;
+  throw new Error("CDP_API_KEY_ID ve CDP_API_KEY_SECRET tanımlı değil");
+}
+
+function keyInfo() {
+  if (KEY_ID && KEY_SECRET) return `secret key id: ${KEY_ID.slice(0, 8)}…, secret ${KEY_SECRET.length} karakter`;
+  return CLIENT_KEY ? `client key: ${CLIENT_KEY.slice(0, 6)}…, ${CLIENT_KEY.length} karakter` : "anahtar yok";
+}
 const MAX_ROWS = 50_000;
 
 const FROM = `'${YEAR}-01-01 00:00:00'`;
@@ -27,13 +68,12 @@ interface SqlResponse<T> {
 }
 
 export async function runSql<T>(sql: string, label = "query"): Promise<T[]> {
-  if (!API_KEY) throw new Error("CDP_CLIENT_API_KEY tanımlı değil");
   let last = "";
   for (let attempt = 0; attempt < 3; attempt++) {
     const started = Date.now();
     const res = await fetch(ENDPOINT, {
       method: "POST",
-      headers: { authorization: `Bearer ${API_KEY}`, "content-type": "application/json" },
+      headers: { authorization: await authHeader(), "content-type": "application/json" },
       body: JSON.stringify({ sql }),
       cache: "no-store",
     });
@@ -43,7 +83,7 @@ export async function runSql<T>(sql: string, label = "query"): Promise<T[]> {
       return json.result ?? [];
     }
     const body = (await res.text().catch(() => "")).slice(0, 400);
-    last = `CDP ${label} ${res.status} (${Date.now() - started} ms, anahtar: ${API_KEY.slice(0, 6)}…, ${API_KEY.length} karakter) ${body}`;
+    last = `CDP ${label} ${res.status} (${Date.now() - started} ms, ${keyInfo()}) ${body}`;
     console.warn(last);
     // Sadece oran sınırı ve geçici ağ geçidi hatalarında tekrar dene; sorgu hatası/zaman aşımı tekrar denenmez
     if (res.status !== 429 && res.status !== 502 && res.status !== 503) break;

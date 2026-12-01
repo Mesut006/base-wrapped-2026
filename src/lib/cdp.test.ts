@@ -71,6 +71,8 @@ describe("fetchActivity (sahte fetch)", () => {
   beforeEach(() => {
     vi.resetModules();
     process.env.CDP_CLIENT_API_KEY = ' "test-key" ';
+    delete process.env.CDP_API_KEY_ID;
+    delete process.env.CDP_API_KEY_SECRET;
   });
   afterEach(() => vi.unstubAllGlobals());
 
@@ -91,6 +93,41 @@ describe("fetchActivity (sahte fetch)", () => {
     expect(r.tokenTransfers).toHaveLength(0);
   });
 
+  it("Ed25519 secret key ile JWT üretir", async () => {
+    const { generateKeyPairSync } = await import("node:crypto");
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const seed = privateKey.export({ type: "pkcs8", format: "der" }).subarray(-32);
+    const pub = publicKey.export({ type: "spki", format: "der" }).subarray(-32);
+    process.env.CDP_API_KEY_ID = "1234abcd-0000-0000-0000-000000000000";
+    process.env.CDP_API_KEY_SECRET = Buffer.concat([seed, pub]).toString("base64");
+    let auth = "";
+    vi.stubGlobal("fetch", async (_u: string, init: RequestInit) => {
+      auth = (init.headers as Record<string, string>).authorization;
+      return new Response(JSON.stringify({ result: [] }), { status: 200 });
+    });
+    const { runSql } = await import("./cdp");
+    await runSql("SELECT 1");
+    expect(auth).toMatch(/^Bearer eyJ[\w-]+\.[\w-]+\.[\w-]+$/);
+  });
+
+  it("EC (PEM, kaçışlı satır sonu) secret key ile JWT üretir", async () => {
+    const { generateKeyPairSync } = await import("node:crypto");
+    const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+    const pem = privateKey.export({ type: "sec1", format: "pem" }).toString();
+    process.env.CDP_API_KEY_ID = "organizations/x/apiKeys/y";
+    process.env.CDP_API_KEY_SECRET = pem.replace(/\n/g, "\\n"); // Vercel'deki gibi kaçışlı
+    let auth = "";
+    vi.stubGlobal("fetch", async (_u: string, init: RequestInit) => {
+      auth = (init.headers as Record<string, string>).authorization;
+      return new Response(JSON.stringify({ result: [] }), { status: 200 });
+    });
+    const { runSql } = await import("./cdp");
+    await runSql("SELECT 1");
+    expect(auth).toMatch(/^Bearer eyJ[\w-]+\.[\w-]+\.[\w-]+$/);
+    const payload = JSON.parse(Buffer.from(auth.split(".")[1], "base64url").toString());
+    expect(payload.uris?.[0] ?? payload.uri).toContain("POST api.cdp.coinbase.com/platform/v2/data/query/run");
+  });
+
   it("geçersiz adresi reddeder (SQL'e girmez)", async () => {
     const { fetchActivity } = await import("./cdp");
     await expect(fetchActivity("0xabc' OR 1=1 --")).rejects.toThrow("Geçersiz adres");
@@ -99,6 +136,6 @@ describe("fetchActivity (sahte fetch)", () => {
   it("anlamlı hata mesajı", async () => {
     vi.stubGlobal("fetch", async () => new Response('{"errorType":"unauthorized"}', { status: 401 }));
     const { fetchActivity } = await import("./cdp");
-    await expect(fetchActivity(ME)).rejects.toThrow(/CDP activity 401 .*anahtar: test-k…, 8 karakter/);
+    await expect(fetchActivity(ME)).rejects.toThrow(/CDP activity 401 .*client key: test-k…, 8 karakter/);
   });
 });
