@@ -10,7 +10,8 @@ import { YEAR_END, YEAR_START, type ActivityTx, type NftTransfer, type RawActivi
  * BLOCKSCOUT_URL ile adres elle de verilebilir.
  */
 const BASE_CHAIN_ID = 8453;
-const API_KEY = process.env.BLOCKSCOUT_API_KEY;
+// Kopyala-yapıştırda kalan boşluk ve tırnakları temizle
+const API_KEY = process.env.BLOCKSCOUT_API_KEY?.trim().replace(/^["']|["']$/g, "") || undefined;
 const BASE_URL = (
   process.env.BLOCKSCOUT_URL || (API_KEY ? `https://api.blockscout.com/${BASE_CHAIN_ID}` : "https://base.blockscout.com")
 ).replace(/\/$/, "");
@@ -21,14 +22,16 @@ async function getJson<T>(url: string): Promise<T> {
   const u = new URL(url);
   if (API_KEY) u.searchParams.set("apikey", API_KEY);
   for (let attempt = 0; attempt < 3; attempt++) {
-    const res = await fetch(u, { headers: { accept: "application/json" }, next: { revalidate: 3600 } });
+    const headers: Record<string, string> = { accept: "application/json" };
+    if (API_KEY) headers.authorization = `Bearer ${API_KEY}`;
+    const res = await fetch(u, { headers, next: { revalidate: 3600 } });
     if (res.status === 429 || res.status >= 500) {
       await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
       continue;
     }
     if (!res.ok) {
       const body = (await res.text().catch(() => "")).slice(0, 200);
-      throw new Error(`Blockscout ${res.status}: ${u.host}${u.pathname} ${API_KEY ? "(anahtarlı)" : "(anahtarsız)"} ${body}`);
+      throw new Error(`Blockscout ${res.status}: ${u.host}${u.pathname} ${API_KEY ? `(anahtar: ${API_KEY.slice(0, 7)}…, ${API_KEY.length} karakter)` : "(anahtarsız)"} ${body}`);
     }
     return (await res.json()) as T;
   }
