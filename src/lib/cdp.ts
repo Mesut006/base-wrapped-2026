@@ -34,7 +34,7 @@ export async function runSql<T>(sql: string, label = "query"): Promise<T[]> {
     const res = await fetch(ENDPOINT, {
       method: "POST",
       headers: { authorization: `Bearer ${API_KEY}`, "content-type": "application/json" },
-      body: JSON.stringify({ sql, cache: { maxAgeMs: 900_000 } }),
+      body: JSON.stringify({ sql }),
       cache: "no-store",
     });
     if (res.ok) {
