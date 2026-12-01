@@ -115,25 +115,26 @@ LIMIT ${MAX_ROWS}`.trim();
 }
 
 /**
- * Transferler: sadece cüzdanın işlem yaptığı bloklara bakılır (block_number IN …).
- * Tüm yılın olaylarını taramak CDP'nin veri sınırını aşıyor; blok listesiyle sorgu çok ucuz.
- * Bu bloklardaki, cüzdanın topic'lerde geçtiği ERC-20/721/1155 transferleri döner.
+ * Transferler: sadece cüzdanın işlem yaptığı GÜNLER (zaman indeksi) ve o günlerdeki BLOKLAR taranır.
+ * Zaman aralığı vermeden ya da tüm yılı taramak CDP'nin veri sınırını aşıyor.
  */
-export function transfersSql(addr: string, blocks: number[]) {
+export function transfersSql(addr: string, blocks: number[], days: string[]) {
   const padded = "0x000000000000000000000000" + addr.slice(2);
   return `
 SELECT transaction_hash AS hash, toUnixTimestamp(block_timestamp) AS ts, address AS contract,
        event_signature AS sig, length(topics) AS n, topics[2] AS t2, topics[3] AS t3, topics[4] AS t4
 FROM base.events
-WHERE block_number IN (${blocks.join(",")})
+WHERE toDate(block_timestamp) IN (${days.map((d) => `'${d}'`).join(",")})
+  AND block_number IN (${blocks.join(",")})
   AND event_signature IN ('${TRANSFER}', '${TRANSFER_SINGLE}')
   AND has(topics, '${padded}')
   AND action = 'added'
 LIMIT ${MAX_ROWS}`.trim();
 }
 
-/** Sorgu metni 10.000 karakter sınırının altında kalsın diye blok listesi parçalanır */
-export const BLOCKS_PER_QUERY = 700;
+/** Bir transfer sorgusunda en fazla bu kadar gün / blok (sorgu metni 10.000 karakter sınırı ve veri sınırı için) */
+export const DAYS_PER_QUERY = 24;
+export const BLOCKS_PER_QUERY = 600;
 
 const isTooBig = (e: unknown) => /limit|exceed|scanned more|memory|timed?_?out|timeout| 408 | 504 /i.test(String((e as Error)?.message ?? e));
 const MIN_SPAN_S = 14 * 86400;
@@ -243,24 +244,54 @@ export async function fetchActivity(address: string): Promise<RawActivity> {
   const warnings: string[] = [];
   const activity = await rangedQuery<ActivityRow>("activity", (f, t) => activitySql(addr, f, t));
 
-  const blocks = [...new Set(activity.map((r) => Number(r.bn)).filter((n) => Number.isFinite(n) && n > 0))].sort((a, b) => a - b);
-  const chunks: number[][] = [];
-  for (let i = 0; i < blocks.length; i += BLOCKS_PER_QUERY) chunks.push(blocks.slice(i, i + BLOCKS_PER_QUERY));
+  // Aktivite gün gün gruplanır: [gün, o günün blokları]
+  const byDay = new Map<string, Set<number>>();
+  for (const r of activity) {
+    const bn = Number(r.bn);
+    if (!Number.isFinite(bn) || bn <= 0) continue;
+    const day = new Date(Number(r.ts) * 1000).toISOString().slice(0, 10);
+    if (!byDay.has(day)) byDay.set(day, new Set());
+    byDay.get(day)!.add(bn);
+  }
+  const days = [...byDay.keys()].sort();
+  const groups: string[][] = [];
+  let cur: string[] = [];
+  let curBlocks = 0;
+  for (const d of days) {
+    const n = byDay.get(d)!.size;
+    if (cur.length && (cur.length >= DAYS_PER_QUERY || curBlocks + n > BLOCKS_PER_QUERY)) {
+      groups.push(cur);
+      cur = [];
+      curBlocks = 0;
+    }
+    cur.push(d);
+    curBlocks += n;
+  }
+  if (cur.length) groups.push(cur);
 
-  // Transfer sorgusu başarısız olursa işlem istatistikleriyle devam et (ama nedenini kaydet)
-  const transferParts = await Promise.all(
-    chunks.map((c, i) =>
-      runSql<TransferRow>(transfersSql(addr, c), `transfers ${i + 1}/${chunks.length}`).catch((e) => {
-        const msg = String((e as Error).message).slice(0, 300);
-        warnings.push(msg);
-        console.warn("transfers query failed", addr, msg);
-        return [] as TransferRow[];
-      }),
-    ),
-  );
+  let transferQueries = 0;
+  // Bir grup yine sınıra takılırsa günleri ikiye bölüp tekrar dene
+  const runGroup = async (g: string[]): Promise<TransferRow[]> => {
+    transferQueries++;
+    const blocks = g.flatMap((d) => [...byDay.get(d)!]);
+    try {
+      return await runSql<TransferRow>(transfersSql(addr, blocks, g), `transfers ${g[0]}…${g[g.length - 1]}`);
+    } catch (e) {
+      if (isTooBig(e) && g.length > 1 && transferQueries < 30) {
+        const mid = Math.ceil(g.length / 2);
+        const [l, r] = await Promise.all([runGroup(g.slice(0, mid)), runGroup(g.slice(mid))]);
+        return l.concat(r);
+      }
+      const msg = String((e as Error).message).slice(0, 300);
+      warnings.push(msg);
+      console.warn("transfers query failed", addr, msg);
+      return [];
+    }
+  };
+  const transferParts = await Promise.all(groups.map(runGroup));
   const tr = transferParts.flat();
   const raw = rowsToActivity(addr, activity, tr, activity.length >= MAX_ROWS || tr.length >= MAX_ROWS);
-  return { ...raw, warnings, queries: { blocks: blocks.length, transferQueries: chunks.length } } as RawActivity;
+  return { ...raw, warnings, queries: { blocks: activity.length, transferQueries } } as RawActivity;
 }
 
 // ---------------------------------------------------------------------------

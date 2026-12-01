@@ -32,7 +32,7 @@ async function build(address: string, tzOffsetMin: number): Promise<WrappedResul
  * Sonuçlar Vercel'in kalıcı önbelleğinde 6 saat tutulur: aynı cüzdan için CDP'ye tekrar sorgu atılmaz
  * (ücretsiz kotayı korur). Aynı sunucu örneğindeki eşzamanlı istekler de tek sorguda birleşir.
  */
-const cached = unstable_cache(build, ["wrapped-v2"], { revalidate: 6 * 60 * 60 });
+const cached = unstable_cache(build, ["wrapped-v3"], { revalidate: 6 * 60 * 60 });
 const inflight = new Map<string, Promise<WrappedResult>>();
 
 export function getWrapped(address: string, tzOffsetMin = 0): Promise<WrappedResult> {

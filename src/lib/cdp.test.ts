@@ -17,8 +17,9 @@ describe("SQL", () => {
     expect(a).toContain("'2027-01-01 00:00:00'");
     expect(a).toContain("UNION ALL");
     expect(a).not.toContain("input");
-    const t = transfersSql(ME, [100, 200]);
+    const t = transfersSql(ME, [100, 200], ["2026-03-01"]);
     expect(t).toContain("block_number IN (100,200)");
+    expect(t).toContain("toDate(block_timestamp) IN ('2026-03-01')");
     expect(t).toContain(`has(topics, '${PAD}')`);
     expect(t).toContain("Transfer(address,address,uint256)");
   });
@@ -153,26 +154,30 @@ describe("fetchActivity (sahte fetch)", () => {
     expect(r.txs).toHaveLength(5);
   });
 
-  it("transferleri işlem yapılan bloklarla, sınırı aşmayan parçalarla sorgular", async () => {
+  it("transferleri aktif günler ve bloklarla, sınırlı gruplar halinde sorgular", async () => {
     const sqls: string[] = [];
     vi.stubGlobal("fetch", async (_u: string, init: RequestInit) => {
       const sql: string = JSON.parse(String(init.body)).sql;
       sqls.push(sql);
       if (sql.includes("base.events")) {
+        // Çok günlü sorgular sınırı aşsın; bölünce çalışsın
+        const days = (sql.match(/toDate\(block_timestamp\) IN \(([^)]*)\)/)![1].match(/'/g)!.length) / 2;
+        if (days > 12) return new Response('{"errorMessage":"Query scanned more data than the per-query limit allows"}', { status: 400 });
         return new Response(JSON.stringify({ result: [{ hash: "0xt", ts: JAN1 + 1, contract: "0xtok", sig: "Transfer(address,address,uint256)", n: 3, t2: PAD, t3: OTHER, t4: null }] }), { status: 200 });
       }
-      // Her çeyrek 400 farklı blokta işlem (toplam 1600 blok)
-      const q = sqls.length;
-      const rows = Array.from({ length: 400 }, (_, i) => ({ kind: "tx", bn: 38_000_000 + q * 1000 + i, hash: `0x${q}_${i}`, ts: JAN1 + 1, target: "0xabc", value: "0", fee: "0", ok: 1 }));
+      if (!sql.includes("'2026-01-01 00:00:00'")) return new Response(JSON.stringify({ result: [] }), { status: 200 });
+      // 1. çeyrekte 60 farklı günde, günde 2 blok
+      const rows = Array.from({ length: 120 }, (_, i) => ({ kind: "tx", bn: 38_000_000 + i, hash: `0x${i}`, ts: JAN1 + Math.floor(i / 2) * 86400 + 60, target: "0xabc", value: "0", fee: "0", ok: 1 }));
       return new Response(JSON.stringify({ result: rows }), { status: 200 });
     });
     const { fetchActivity } = await import("./cdp");
     const r = await fetchActivity(ME);
     const ev = sqls.filter((s) => s.includes("base.events"));
-    expect(ev).toHaveLength(Math.ceil(r.queries!.blocks / 700));
     expect(ev.every((s) => s.length < 10_000)).toBe(true);
-    expect(r.tokenTransfers.length).toBe(1); // aynı olay tekrarları tekilleşir
     expect(r.warnings).toEqual([]);
+    expect(r.tokenTransfers.length).toBe(1); // tekrar eden olay tekilleşir
+    // 60 gün → 24+24+12 gün → 24'lük iki grup ikiye bölünür → 3 + 4 = 7 sorgu
+    expect(r.queries!.transferQueries).toBe(7);
   });
 
   it("geçersiz adresi reddeder (SQL'e girmez)", async () => {
